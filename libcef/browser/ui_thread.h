@@ -15,6 +15,7 @@
 #include "base/synchronization/lock.h"
 #include "base/synchronization/waitable_event.h"
 #include "base/threading/platform_thread.h"
+#include "build/build_config.h"
 #include "content/public/browser/browser_main_runner.h"
 #include "content/public/common/main_function_params.h"
 
@@ -23,7 +24,9 @@ class CefMainRunner;
 // Used to run the UI on a separate thread.
 class CefUIThread final : public base::PlatformThread::Delegate {
  public:
-  CefUIThread(CefMainRunner* runner, base::OnceClosure setup_callback);
+  CefUIThread(CefMainRunner* runner,
+              base::OnceClosure setup_callback,
+              bool ui_thread_owns_glib_context);
   ~CefUIThread() override;
 
   void Start();
@@ -40,9 +43,26 @@ class CefUIThread final : public base::PlatformThread::Delegate {
  private:
   void ThreadMain() override;
 
+#if BUILDFLAG(IS_LINUX) && defined(USE_GLIB)
+  // If requested via CefSettings.ui_thread_owns_glib_context, take ownership
+  // of the default GLib main context so that the UI message pump and GTK run
+  // on it. Must be called on the UI thread before the UI message pump is
+  // created.
+  void MaybeAcquireDefaultMainContext();
+  void MaybeReleaseDefaultMainContext();
+#endif
+
   const raw_ptr<CefMainRunner> runner_;
   base::OnceClosure setup_callback_;
   base::OnceClosure shutdown_callback_;
+
+#if BUILDFLAG(IS_LINUX)
+#if defined(USE_GLIB)
+  const bool request_default_main_context_;
+#endif
+  // True if the UI thread owns the default GLib main context.
+  bool owns_default_main_context_ = false;
+#endif
 
   std::unique_ptr<content::BrowserMainRunner> browser_runner_;
 

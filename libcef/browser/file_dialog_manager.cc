@@ -415,8 +415,9 @@ void CefFileDialogManager::RunSelectFile(
   }
 
 #if BUILDFLAG(IS_LINUX)
-  // We can't use GtkUi in combination with multi-threaded-message-loop because
-  // Chromium's GTK implementation doesn't use GDK threads.
+  // Default Linux file dialogs remain disabled under
+  // multi-threaded-message-loop, including when ui_thread_owns_glib_context is
+  // enabled.
   if (!!CefContext::Get()->settings().multi_threaded_message_loop) {
     LOG(ERROR) << "Default dialog implementation is not available; "
                   "canceling the file dialog";

@@ -25,7 +25,9 @@ class WaitableEvent;
 // Manages the main process lifespan and related objects.
 class CefMainRunner final {
  public:
-  CefMainRunner(bool multi_threaded_message_loop, bool external_message_pump);
+  CefMainRunner(bool multi_threaded_message_loop,
+                bool external_message_pump,
+                bool ui_thread_owns_glib_context);
 
   CefMainRunner(const CefMainRunner&) = delete;
   CefMainRunner& operator=(const CefMainRunner&) = delete;
@@ -89,6 +91,7 @@ class CefMainRunner final {
 
   const bool multi_threaded_message_loop_;
   const bool external_message_pump_;
+  const bool ui_thread_owns_glib_context_;
 
   std::unique_ptr<content::ContentMainRunner> main_runner_;
 

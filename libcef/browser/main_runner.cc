@@ -43,9 +43,11 @@
 #endif
 
 CefMainRunner::CefMainRunner(bool multi_threaded_message_loop,
-                             bool external_message_pump)
+                             bool external_message_pump,
+                             bool ui_thread_owns_glib_context)
     : multi_threaded_message_loop_(multi_threaded_message_loop),
-      external_message_pump_(external_message_pump) {}
+      external_message_pump_(external_message_pump),
+      ui_thread_owns_glib_context_(ui_thread_owns_glib_context) {}
 
 bool CefMainRunner::Initialize(CefSettings* settings,
                                CefRefPtr<CefApp> application,
@@ -418,7 +420,8 @@ int CefMainRunner::RunMainProcess(
 bool CefMainRunner::CreateUIThread(base::OnceClosure setup_callback) {
   DCHECK(!ui_thread_);
 
-  ui_thread_ = std::make_unique<CefUIThread>(this, std::move(setup_callback));
+  ui_thread_ = std::make_unique<CefUIThread>(this, std::move(setup_callback),
+                                             ui_thread_owns_glib_context_);
   ui_thread_->Start();
   ui_thread_->WaitUntilThreadStarted();
 

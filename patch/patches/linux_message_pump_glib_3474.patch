@@ -1,0 +1,217 @@
+diff --git base/message_loop/message_pump_glib.cc base/message_loop/message_pump_glib.cc
+index 53b4ec0de768b0df809fd3fd9975d3aac7338dca..110d15151d0e8abd74905ab2ef09cc69ea9b4fe4 100644
+--- base/message_loop/message_pump_glib.cc
++++ base/message_loop/message_pump_glib.cc
+@@ -63,6 +63,9 @@
+   return pid > 0 && tid > 0 && pid == tid;
+ }
+ 
++// Set by MessagePumpGlib::SetUseDefaultContextOnCurrentThread().
++constinit thread_local bool g_use_default_context_on_current_thread = false;
++
+ // A brief refresher on GLib:
+ //     GLib sources have four callbacks: Prepare, Check, Dispatch and Finalize.
+ // On each iteration of the GLib pump, it calls each source's Prepare function.
+@@ -458,6 +461,9 @@
+   DCHECK(!g_main_context_get_thread_default());
+   if (RunningOnMainThread()) {
+     context_ = g_main_context_default();
++  } else if (g_use_default_context_on_current_thread) {
++    DCHECK(g_main_context_is_owner(g_main_context_default()));
++    context_ = g_main_context_default();
+   } else {
+     owned_context_ = std::unique_ptr<GMainContext, GMainContextDeleter>(
+         g_main_context_new());
+@@ -494,6 +500,14 @@
+   g_source_attach(work_source_.get(), context_);
+ }
+ 
++// static
++void MessagePumpGlib::SetUseDefaultContextOnCurrentThread(bool use_default) {
++  if (use_default) {
++    DCHECK(g_main_context_is_owner(g_main_context_default()));
++  }
++  g_use_default_context_on_current_thread = use_default;
++}
++
+ MessagePumpGlib::~MessagePumpGlib() {
+   work_source_.reset();
+   io_watcher_.reset();
+diff --git base/message_loop/message_pump_glib.h base/message_loop/message_pump_glib.h
+index 2e5376a5a8e5095ea4da9495bce2800da1cd7c81..5d325566b7638df2fc698a744cfc4128d1dd5c93 100644
+--- base/message_loop/message_pump_glib.h
++++ base/message_loop/message_pump_glib.h
+@@ -79,6 +79,15 @@
+ 
+   ~MessagePumpGlib() override;
+ 
++  // By default a MessagePumpGlib created on a thread other than the process
++  // main thread uses a new GMainContext that it pushes as the thread-default
++  // context. Calling this method with |use_default| set to true before creating
++  // the pump on the current thread makes it use the global default GMainContext
++  // instead, as it does on the main thread. The current thread must own the
++  // default context (see g_main_context_acquire()) for the lifetime of the
++  // pump. Call with |use_default| set to false before releasing ownership.
++  static void SetUseDefaultContextOnCurrentThread(bool use_default);
++
+   // Part of WatchableIOMessagePumpPosix interface.
+   // Please refer to WatchableIOMessagePumpPosix docs for more details.
+   bool WatchFileDescriptor(int fd,
+diff --git base/message_loop/message_pump_glib_unittest.cc base/message_loop/message_pump_glib_unittest.cc
+index 9823fa62eccfa78be3025702849129efad5cbb14..97daa2097cac9a983d0f945799087d0ee3f69b33 100644
+--- base/message_loop/message_pump_glib_unittest.cc
++++ base/message_loop/message_pump_glib_unittest.cc
+@@ -10,6 +10,7 @@
+ #include <algorithm>
+ #include <memory>
+ #include <string_view>
++#include <utility>
+ #include <vector>
+ 
+ #include "base/files/file_util.h"
+@@ -28,9 +29,13 @@
+ #include "base/task/current_thread.h"
+ #include "base/task/single_thread_task_executor.h"
+ #include "base/task/single_thread_task_runner.h"
++#include "base/test/scoped_run_loop_timeout.h"
+ #include "base/test/task_environment.h"
++#include "base/test/test_timeouts.h"
+ #include "base/test/tracing/trace_event_analyzer.h"
+ #include "base/test/tracing/trace_test_utils.h"
++#include "base/threading/platform_thread.h"
++#include "base/threading/simple_thread.h"
+ #include "base/threading/thread.h"
+ #include "build/build_config.h"
+ #include "testing/gtest/include/gtest/gtest.h"
+@@ -871,4 +876,131 @@
+                                             Owned(std::move(watcher))));
+ }
+ 
++namespace {
++
++class DefaultContextThreadDelegate : public DelegateSimpleThread::Delegate {
++ public:
++  void Run() override {
++    acquired_default_context_ =
++        g_main_context_acquire(g_main_context_default());
++    if (!acquired_default_context_) {
++      return;
++    }
++    thread_id_ = PlatformThread::CurrentId();
++
++    MessagePumpGlib::SetUseDefaultContextOnCurrentThread(true);
++    {
++      auto pump = std::make_unique<MessagePumpGlib>();
++      SingleThreadTaskExecutor executor(std::move(pump));
++
++      used_default_context_ = (g_main_context_get_thread_default() == nullptr);
++      if (used_default_context_) {
++        struct DispatchState {
++          bool source_dispatched = false;
++          bool task_ran = false;
++          PlatformThreadId source_thread_id = kInvalidThreadId;
++          OnceClosure quit;
++        } state;
++
++        test::ScopedRunLoopTimeout timeout(FROM_HERE,
++                                           TestTimeouts::action_timeout());
++        RunLoop run_loop;
++        state.quit = run_loop.QuitClosure();
++
++        GSource* source = g_idle_source_new();
++        g_source_set_callback(
++            source,
++            [](gpointer data) -> gboolean {
++              auto* s = static_cast<DispatchState*>(data);
++              s->source_dispatched = true;
++              s->source_thread_id = PlatformThread::CurrentId();
++              if (s->task_ran && s->quit) {
++                std::move(s->quit).Run();
++              }
++              return G_SOURCE_REMOVE;
++            },
++            &state, nullptr);
++        g_source_attach(source, g_main_context_default());
++
++        post_task_succeeded_ =
++            SingleThreadTaskRunner::GetCurrentDefault()->PostTask(
++                FROM_HERE, BindOnce(
++                               [](DispatchState* s) {
++                                 s->task_ran = true;
++                                 if (s->source_dispatched && s->quit) {
++                                   std::move(s->quit).Run();
++                                 }
++                               },
++                               Unretained(&state)));
++
++        if (post_task_succeeded_) {
++          run_loop.Run();
++        }
++        g_source_destroy(source);
++        g_source_unref(source);
++
++        default_source_dispatched_ = state.source_dispatched;
++        task_ran_ = state.task_ran;
++        source_thread_id_ = state.source_thread_id;
++      }
++    }
++
++    MessagePumpGlib::SetUseDefaultContextOnCurrentThread(false);
++    g_main_context_release(g_main_context_default());
++
++    // After resetting the opt-in and releasing ownership, a new pump on the
++    // same thread must fall back to a private thread-default context.
++    {
++      auto pump = std::make_unique<MessagePumpGlib>();
++      SingleThreadTaskExecutor executor(std::move(pump));
++      GMainContext* thread_default = g_main_context_get_thread_default();
++      context_after_reset_is_private_ =
++          (thread_default != nullptr &&
++           thread_default != g_main_context_default());
++    }
++  }
++
++  bool acquired_default_context() const { return acquired_default_context_; }
++  PlatformThreadId thread_id() const { return thread_id_; }
++  PlatformThreadId source_thread_id() const { return source_thread_id_; }
++  bool used_default_context() const { return used_default_context_; }
++  bool context_after_reset_is_private() const {
++    return context_after_reset_is_private_;
++  }
++  bool default_source_dispatched() const { return default_source_dispatched_; }
++  bool post_task_succeeded() const { return post_task_succeeded_; }
++  bool task_ran() const { return task_ran_; }
++
++ private:
++  bool acquired_default_context_ = false;
++  PlatformThreadId thread_id_ = kInvalidThreadId;
++  PlatformThreadId source_thread_id_ = kInvalidThreadId;
++  bool used_default_context_ = false;
++  bool context_after_reset_is_private_ = false;
++  bool default_source_dispatched_ = false;
++  bool post_task_succeeded_ = false;
++  bool task_ran_ = false;
++};
++
++}  // namespace
++
++// Tests that SetUseDefaultContextOnCurrentThread() lets a secondary thread
++// run MessagePumpGlib on g_main_context_default(), dispatches sources attached
++// to the default context on that thread, and reverts to a private context
++// after being reset.
++TEST(MessagePumpGLibDefaultContextTest, SecondaryThreadUsesDefaultContext) {
++  DefaultContextThreadDelegate delegate;
++  DelegateSimpleThread thread(&delegate, "MessagePumpGlibDefaultContextTest");
++  thread.Start();
++  thread.Join();
++
++  EXPECT_TRUE(delegate.acquired_default_context());
++  EXPECT_TRUE(delegate.used_default_context());
++  EXPECT_TRUE(delegate.post_task_succeeded());
++  EXPECT_TRUE(delegate.default_source_dispatched());
++  EXPECT_TRUE(delegate.task_ran());
++  EXPECT_EQ(delegate.thread_id(), delegate.source_thread_id());
++  EXPECT_TRUE(delegate.context_after_reset_is_private());
++}
++
+ }  // namespace base

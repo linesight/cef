@@ -454,6 +454,11 @@ struct CefSettingsTraits {
     cef_string_clear(&s->keychain_service_name);
     cef_string_clear(&s->keychain_account_name);
 #endif
+#if CEF_API_ADDED(CEF_EXPERIMENTAL)
+    if (CEF_MEMBER_EXISTS(s, ui_thread_owns_glib_context)) {
+      s->ui_thread_owns_glib_context = 0;
+    }
+#endif
   }
 
   static inline void set(const struct_type* src,
@@ -534,6 +539,13 @@ struct CefSettingsTraits {
                      src->keychain_account_name.length,
                      &target->keychain_account_name, copy);
     }
+#endif
+
+#if CEF_API_ADDED(CEF_EXPERIMENTAL)
+    target->ui_thread_owns_glib_context =
+        CEF_MEMBER_EXISTS(src, ui_thread_owns_glib_context)
+            ? src->ui_thread_owns_glib_context
+            : 0;
 #endif
   }
 };

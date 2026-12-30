@@ -530,6 +530,34 @@ typedef struct _cef_settings_t {
   ///
   cef_string_t keychain_account_name;
 #endif
+
+#if CEF_API_ADDED(CEF_EXPERIMENTAL)
+  ///
+  /// Set to true (1) on Linux with multi_threaded_message_loop (and
+  /// external_message_pump false) in GLib/GTK builds to have the CEF UI thread
+  /// acquire g_main_context_default() so GtkUi (including X11 IME) can run on
+  /// it. Ignored with a warning on other platforms or configurations.
+  ///
+  /// Requirements:
+  /// - Do not initialize GTK/GDK before CefInitialize(), or use GTK/GDK or
+  ///   iterate g_main_context_default() on another thread while running or
+  ///   after CefShutdown() (sources remain attached). Blocking loops (for
+  ///   example, g_main_loop_run() or Qt's GLib QApplication::exec()) will
+  ///   hang; non-blocking iterations dispatch nothing.
+  /// - GLib sources attached to the default context (before or after startup)
+  ///   run on the CEF UI thread.
+  /// - Do not call g_log_set_writer_func() (Chromium's GTK init installs a
+  ///   global writer; a second call aborts).
+  /// - On X11, GTK init can replace process-global Xlib error handlers.
+  /// - Qt hosts require a build with use_qt5/use_qt6 disabled unless
+  ///   qualified (Chromium's QtUi creates its own QApplication).
+  /// - If another thread owns the context at startup, CEF logs an error and
+  ///   falls back to ordinary MTML without GtkUi; later loops/calls are not
+  ///   detected. Default Linux file dialogs stay disabled (use
+  ///   CefDialogHandler).
+  ///
+  int ui_thread_owns_glib_context;
+#endif
 } cef_settings_t;
 
 ///

@@ -16,10 +16,15 @@
 #include "cef/libcef/browser/request_context_impl.h"
 #include "cef/libcef/browser/thread_util.h"
 #include "cef/libcef/browser/trace_subscriber.h"
+#include "cef/libcef/common/api_version_util.h"
 #include "cef/libcef/common/cef_switches.h"
 #include "chrome/browser/browser_process_impl.h"
 #include "components/network_session_configurator/common/network_switches.h"
 #include "ui/base/ui_base_switches.h"
+
+#if BUILDFLAG(IS_LINUX)
+#include "ui/base/buildflags.h"
+#endif
 
 #if BUILDFLAG(IS_WIN)
 #include "base/strings/utf_string_conversions.h"
@@ -389,10 +394,35 @@ bool CefContext::Initialize(const CefMainArgs& args,
   NormalizePathAndSet(settings_.resources_dir_path, "resources_dir_path");
   NormalizePathAndSet(settings_.locales_dir_path, "locales_dir_path");
 
+  bool ui_thread_owns_glib_context = false;
+  if (CEF_API_IS_ADDED(CEF_EXPERIMENTAL) &&
+      settings_.ui_thread_owns_glib_context) {
+#if BUILDFLAG(IS_LINUX)
+    if (!settings_.multi_threaded_message_loop) {
+      LOG(WARNING) << "ui_thread_owns_glib_context requires "
+                      "multi_threaded_message_loop to be enabled; ignoring.";
+    } else if (settings_.external_message_pump) {
+      LOG(WARNING) << "ui_thread_owns_glib_context is incompatible with "
+                      "external_message_pump; ignoring.";
+    } else {
+#if defined(USE_GLIB) && BUILDFLAG(USE_GTK)
+      ui_thread_owns_glib_context = true;
+#else
+      LOG(WARNING) << "ui_thread_owns_glib_context requires a build with GLib "
+                      "and GTK enabled; ignoring.";
+#endif
+    }
+#else
+    LOG(WARNING) << "ui_thread_owns_glib_context is only supported on Linux; "
+                    "ignoring.";
+#endif
+  }
+
   browser_info_manager_ = std::make_unique<CefBrowserInfoManager>();
 
   main_runner_ = std::make_unique<CefMainRunner>(
-      settings_.multi_threaded_message_loop, settings_.external_message_pump);
+      settings_.multi_threaded_message_loop, settings_.external_message_pump,
+      ui_thread_owns_glib_context);
 
   const bool initialized = main_runner_->Initialize(
       &settings_, application, args, windows_sandbox_info, &initialized_,

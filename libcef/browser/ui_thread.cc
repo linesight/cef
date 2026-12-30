@@ -7,11 +7,18 @@
 
 #include "base/at_exit.h"
 #include "base/logging.h"
+#include "base/notreached.h"
 #include "cef/libcef/browser/main_runner.h"
 #include "cef/libcef/browser/thread_util.h"
 #include "content/browser/scheduler/browser_task_executor.h"
 
 #if BUILDFLAG(IS_LINUX)
+#if defined(USE_GLIB)
+#include <glib.h>
+
+#include "base/message_loop/message_pump_glib.h"
+#endif
+#include "ui/base/buildflags.h"
 #include "ui/base/ozone_buildflags.h"
 #if BUILDFLAG(SUPPORTS_OZONE_WAYLAND)
 #include "ui/ozone/platform/wayland/ozone_platform_wayland.h"
@@ -26,8 +33,16 @@
 #endif
 
 CefUIThread::CefUIThread(CefMainRunner* runner,
-                         base::OnceClosure setup_callback)
-    : runner_(runner), setup_callback_(std::move(setup_callback)) {}
+                         base::OnceClosure setup_callback,
+                         bool ui_thread_owns_glib_context)
+    : runner_(runner),
+      setup_callback_(std::move(setup_callback))
+#if BUILDFLAG(IS_LINUX) && defined(USE_GLIB)
+      ,
+      request_default_main_context_(ui_thread_owns_glib_context)
+#endif
+{
+}
 
 CefUIThread::~CefUIThread() {
   Stop();
@@ -71,17 +86,20 @@ bool CefUIThread::WaitUntilThreadStarted() const {
 int CefUIThread::InitializeBrowserRunner(
     content::MainFunctionParams main_function_params) {
 #if BUILDFLAG(IS_LINUX)
-  // Disable creation of GtkUi (interface to GTK desktop features) and cause
-  // ui::GetDefaultLinuxUi() (and related functions) to return nullptr. We
-  // can't use GtkUi in combination with multi-threaded-message-loop because
-  // Chromium's GTK implementation doesn't use GDK threads. Light/dark theme
-  // changes will still be detected via DarkModeManagerLinux.
+  // Disable creation of GtkUi (interface to GTK desktop features) so the
+  // LinuxUi factory does not initialize GTK on the wrong thread (falling back
+  // to FallbackLinuxUi). Chromium's GTK implementation doesn't use GDK threads,
+  // so GtkUi can only be used with multi-threaded-message-loop when this thread
+  // owns the default GLib main context and dispatches GTK sources here.
+  // Light/dark theme changes will still be detected via DarkModeManagerLinux.
+  if (!owns_default_main_context_) {
 #if BUILDFLAG(SUPPORTS_OZONE_WAYLAND)
-  ui::SetMultiThreadedMessageLoopWayland();
+    ui::SetMultiThreadedMessageLoopWayland();
 #endif
 #if BUILDFLAG(SUPPORTS_OZONE_X11)
-  ui::SetMultiThreadedMessageLoopX11();
+    ui::SetMultiThreadedMessageLoopX11();
 #endif
+  }
 #endif
 
   // Use our own browser process runner.
@@ -97,6 +115,10 @@ void CefUIThread::ThreadMain() {
 #if BUILDFLAG(IS_WIN)
   // Initializes the COM library on the current thread.
   CoInitialize(nullptr);
+#endif
+
+#if BUILDFLAG(IS_LINUX) && defined(USE_GLIB)
+  MaybeAcquireDefaultMainContext();
 #endif
 
   start_event_.Signal();
@@ -123,9 +145,47 @@ void CefUIThread::ThreadMain() {
   // Run exit callbacks on the UI thread to avoid sequence check failures.
   base::AtExitManager::ProcessCallbacksNow();
 
+#if BUILDFLAG(IS_LINUX) && defined(USE_GLIB)
+  MaybeReleaseDefaultMainContext();
+#endif
+
 #if BUILDFLAG(IS_WIN)
   // Closes the COM library on the current thread. CoInitialize must
   // be balanced by a corresponding call to CoUninitialize.
   CoUninitialize();
 #endif
 }
+
+#if BUILDFLAG(IS_LINUX) && defined(USE_GLIB)
+void CefUIThread::MaybeAcquireDefaultMainContext() {
+  if (!request_default_main_context_) {
+    return;
+  }
+
+#if BUILDFLAG(USE_GTK)
+  // Fails if another thread holds ownership of the default context at
+  // UI-thread startup. Note that this does not detect an embedder that enters
+  // a loop on the default context (for example, QApplication::exec() or
+  // g_main_loop_run()) or calls GTK after CefInitialize() returns.
+  if (!g_main_context_acquire(g_main_context_default())) {
+    LOG(ERROR) << "The default GLib main context is owned by another thread; "
+                  "GTK features (including GTK-based IME on X11) will not be "
+                  "available.";
+    return;
+  }
+
+  owns_default_main_context_ = true;
+  base::MessagePumpGlib::SetUseDefaultContextOnCurrentThread(true);
+#else
+  NOTREACHED() << "Validated in CefContext::Initialize()";
+#endif
+}
+
+void CefUIThread::MaybeReleaseDefaultMainContext() {
+  if (owns_default_main_context_) {
+    base::MessagePumpGlib::SetUseDefaultContextOnCurrentThread(false);
+    g_main_context_release(g_main_context_default());
+    owns_default_main_context_ = false;
+  }
+}
+#endif  // BUILDFLAG(IS_LINUX) && defined(USE_GLIB)
